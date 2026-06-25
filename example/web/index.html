@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Native Bridge — Web Example</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 480px;
+      margin: 0 auto;
+      padding: 24px 16px;
+      background: #f5f5f7;
+      color: #1d1d1f;
+    }
+    h1 { font-size: 1.5rem; margin-bottom: 4px; }
+    p { color: #6e6e73; margin-top: 0; }
+    .card {
+      background: #fff;
+      border-radius: 12px;
+      padding: 20px;
+      margin: 16px 0;
+      box-shadow: 0 1px 3px rgba(0,0,0,.08);
+    }
+    .card h2 { margin: 0 0 12px; font-size: 1.1rem; }
+    button {
+      display: block;
+      width: 100%;
+      padding: 14px;
+      margin: 8px 0;
+      font-size: 1rem;
+      font-weight: 500;
+      border: none;
+      border-radius: 10px;
+      background: #007aff;
+      color: #fff;
+      cursor: pointer;
+      transition: opacity .15s;
+    }
+    button:active { opacity: .7; }
+    button:disabled { opacity: .4; cursor: not-allowed; }
+    button.secondary { background: #e5e5ea; color: #1d1d1f; }
+    .output {
+      background: #f0f0f0;
+      border-radius: 8px;
+      padding: 12px;
+      font-family: "SF Mono", monospace;
+      font-size: .85rem;
+      white-space: pre-wrap;
+      word-break: break-all;
+      min-height: 40px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-size: .75rem;
+      font-weight: 600;
+    }
+    .badge.success { background: #30d158; color: #fff; }
+    .badge.error   { background: #ff453a; color: #fff; }
+    .badge.pending { background: #ffd60a; color: #1d1d1f; }
+    .badge.idle    { background: #8e8e93; color: #fff; }
+    .connection-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .dot {
+      width: 10px; height: 10px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .dot.connected { background: #30d158; }
+    .dot.disconnected { background: #ff453a; }
+    .dot.pending { background: #ffd60a; animation: pulse .8s infinite; }
+    @keyframes pulse { 50% { opacity: .4; } }
+    #status {
+      text-align: center;
+      font-size: .85rem;
+      color: #6e6e73;
+      margin: 8px 0;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>📱 Native Bridge</h1>
+  <p>postMessage RPC — Web → Native → Web</p>
+
+  <!-- ── Handshake Status ──────────────────────────────────────── -->
+  <div class="card">
+    <h2>🔗 Connection</h2>
+    <div class="connection-row">
+      <span class="dot pending" id="dot"></span>
+      <span id="conn-text">Performing handshake…</span>
+    </div>
+    <div class="output" id="output-handshake">⏳ waiting for bridge…</div>
+  </div>
+
+  <!-- ── Camera ──────────────────────────────────────────────── -->
+  <div class="card">
+    <h2>Camera</h2>
+    <button id="btn-camera-rear"  class="secondary" disabled>📷 Open Rear Camera</button>
+    <button id="btn-camera-front" class="secondary" disabled>📷 Open Front Camera</button>
+    <div class="output" id="output-camera">Waiting for handshake…</div>
+  </div>
+
+  <!-- ── Biometric ────────────────────────────────────────────── -->
+  <div class="card">
+    <h2>Biometric</h2>
+    <button id="btn-biometric-face" class="secondary" disabled>😀 Face ID</button>
+    <button id="btn-biometric-finger" class="secondary" disabled>👆 Fingerprint</button>
+    <div class="output" id="output-biometric">Waiting for handshake…</div>
+  </div>
+
+  <!-- ── Error / Timeout ──────────────────────────────────────── -->
+  <div class="card">
+    <h2>Edge Cases</h2>
+    <button id="btn-unknown" class="secondary" disabled>❓ Unknown Method (should fail)</button>
+    <button id="btn-timeout" class="secondary" disabled>⏰ Timeout (short timeout)</button>
+    <div class="output" id="output-edge">Waiting for handshake…</div>
+  </div>
+
+  <p id="status"></p>
+
+  <script type="module">
+    // ════════════════════════════════════════════════════════════════
+    //  Inline bridge (mirrors native-bridge.js)
+    // ════════════════════════════════════════════════════════════════
+
+    const HANDSHAKE_ID = "__bridge_handshake__";
+    const HANDSHAKE_TIMEOUT = 1500;
+
+    const pending = new Map();
+    let idCounter = 0;
+    let targetWindow = null;
+    let targetOrigin = "*";
+
+    let handshakeResolve = null;
+    let handshakeTimer = null;
+
+    function configure(win, origin) {
+      targetWindow = win ?? window.parent;
+      if (origin !== undefined) targetOrigin = origin;
+    }
+
+    function handleNativeResponse(event) {
+      const data = event.data;
+      if (!data || typeof data !== "object" || !data.id) return;
+
+      // ── Handshake response ──────────────────────────────────
+      if (data.id === HANDSHAKE_ID && handshakeResolve && data.platform) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+        const status = {
+          connected: !data.error,
+          platform: data.platform,
+          version: data.version,
+          features: data.features,
+        };
+        handshakeResolve(status);
+        handshakeResolve = null;
+        return;
+      }
+
+      // ── Regular invoke response ─────────────────────────────
+      if (!pending.has(data.id)) return;
+      const req = pending.get(data.id);
+      pending.delete(data.id);
+      clearTimeout(req.timer);
+      if (data.error) {
+        req.reject(new Error(
+          typeof data.error === "string" ? data.error : JSON.stringify(data.error)
+        ));
+      } else {
+        req.resolve(data.result !== undefined ? data.result : data);
+      }
+    }
+
+    function invoke(method, params = {}, timeout = 30000) {
+      return new Promise((resolve, reject) => {
+        const id = `native_${++idCounter}_${Date.now()}`;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`Native bridge: "${method}" timed out after ${timeout}ms`));
+        }, timeout);
+        pending.set(id, { resolve, reject, timer });
+        const win = targetWindow ?? window.parent;
+        win.postMessage({ id, method, params }, targetOrigin);
+      });
+    }
+
+    function performHandshake() {
+      return new Promise((resolve) => {
+        handshakeResolve = resolve;
+        handshakeTimer = setTimeout(() => {
+          if (handshakeResolve) {
+            handshakeResolve({ connected: false });
+            handshakeResolve = null;
+            handshakeTimer = null;
+          }
+        }, HANDSHAKE_TIMEOUT);
+        const win = targetWindow ?? window.parent;
+        win.postMessage({ id: HANDSHAKE_ID, method: "__handshake__", params: {} }, targetOrigin);
+      });
+    }
+
+    function init(origin) {
+      configure(window.parent, origin);
+      window.addEventListener("message", handleNativeResponse);
+      return { ready: performHandshake() };
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    //  Demo simulator — only activates when no native bridge is
+    //  detected. Responds to handshake + stubs native methods.
+    // ════════════════════════════════════════════════════════════════
+
+    function installDemoSimulator() {
+      const stubs = {
+        async open_camera(params) {
+          const facing = params.facing ?? "rear";
+          return { uri: `file:///photos/IMG_${Date.now()}.jpg`, width: 1920, height: 1080, facing };
+        },
+        async biometric(params) {
+          const type = params.type ?? "face";
+          return { authenticated: true, method: type, confidence: 0.97 };
+        },
+        async __handshake__() {
+          return { platform: "demo-simulator", version: "1.0.0", features: ["camera", "biometric"] };
+        },
+      };
+
+      window.addEventListener("message", async (event) => {
+        const { id, method, params } = event.data;
+        if (!id || !method) return;
+
+        const fn = stubs[method];
+        if (!fn) {
+          event.source.postMessage(
+            { id, error: `Native bridge: unknown method "${method}"` },
+            event.origin
+          );
+          return;
+        }
+        // Simulate native latency (100–300ms)
+        await new Promise((r) => setTimeout(r, 100 + Math.random() * 200));
+        try {
+          const result = await fn(params);
+          event.source.postMessage({ id, result }, event.origin);
+        } catch (err) {
+          event.source.postMessage({ id, error: err.message }, event.origin);
+        }
+      });
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    //  Bootstrap
+    // ════════════════════════════════════════════════════════════════
+
+    const bridge = init();
+    installDemoSimulator();
+
+    // ════════════════════════════════════════════════════════════════
+    //  UI
+    // ════════════════════════════════════════════════════════════════
+
+    const dot          = document.getElementById("dot");
+    const connText     = document.getElementById("conn-text");
+    const handshakeOut = document.getElementById("output-handshake");
+    const statusEl     = document.getElementById("status");
+
+    const allButtons = [
+      "btn-camera-rear", "btn-camera-front",
+      "btn-biometric-face", "btn-biometric-finger",
+      "btn-unknown", "btn-timeout",
+    ].map((id) => document.getElementById(id));
+
+    function enableButtons(enabled) {
+      allButtons.forEach((btn) => { btn.disabled = !enabled; });
+    }
+
+    function setOutput(id, label, value, type = "success") {
+      const el = document.getElementById(id);
+      const icon = type === "success" ? "✅" : type === "error" ? "❌" : type === "pending" ? "⏳" : "ℹ️";
+      const json = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+      el.innerHTML = `<span class="badge ${type}">${icon} ${label}</span>\n${json}`;
+    }
+
+    function setStatus(text) {
+      statusEl.textContent = text;
+    }
+
+    function updateHandshakeUI(status) {
+      if (status.connected) {
+        dot.className = "dot connected";
+        connText.textContent = `✅ Connected — ${status.platform ?? "native"} v${status.version ?? "?"}`;
+        handshakeOut.innerHTML = `<span class="badge success">✅ Handshake OK</span>\n${JSON.stringify(status, null, 2)}`;
+        enableButtons(true);
+        setStatus("✅ Bridge ready — tap a button to invoke");
+      } else {
+        dot.className = "dot disconnected";
+        connText.textContent = "⚠️  Standalone mode — no native bridge";
+        handshakeOut.innerHTML = `<span class="badge idle">ℹ️ No native container</span>\n{ "connected": false }`;
+        enableButtons(true); // Buttons still work with the demo simulator
+        setStatus("⚠️  No native bridge — using demo simulator");
+      }
+    }
+
+    // ── Wait for handshake ─────────────────────────────────────
+    bridge.ready.then(updateHandshakeUI);
+
+    // ── Wire buttons ───────────────────────────────────────────
+    async function callNative(method, params, outputId, timeout) {
+      setStatus(`📤 invoke("${method}") …`);
+      setOutput(outputId, "pending", `invoke("${method}", ${JSON.stringify(params)})`, "pending");
+      try {
+        const result = await invoke(method, params, timeout);
+        setStatus(`✅ ${method} succeeded`);
+        setOutput(outputId, "result", result, "success");
+      } catch (err) {
+        setStatus(`❌ ${method} failed: ${err.message}`);
+        setOutput(outputId, "error", err.message, "error");
+      }
+    }
+
+    document.getElementById("btn-camera-rear").onclick = () =>
+      callNative("open_camera", { facing: "rear" }, "output-camera");
+
+    document.getElementById("btn-camera-front").onclick = () =>
+      callNative("open_camera", { facing: "front" }, "output-camera");
+
+    document.getElementById("btn-biometric-face").onclick = () =>
+      callNative("biometric", { type: "face" }, "output-biometric");
+
+    document.getElementById("btn-biometric-finger").onclick = () =>
+      callNative("biometric", { type: "fingerprint" }, "output-biometric");
+
+    document.getElementById("btn-unknown").onclick = () =>
+      callNative("nonexistent_method", {}, "output-edge");
+
+    document.getElementById("btn-timeout").onclick = () =>
+      callNative("open_camera", {}, "output-edge", 10);
+  </script>
+</body>
+</html>
